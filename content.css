@@ -1,0 +1,557 @@
+/* The button sits in a corner of the photo or video, over it, so Instagram's own layout never changes. It
+   has a look of its own, so it reads as an extension's and not as Instagram's: a small dark glass square
+   with the extension's warm gradient. Unless the settings say "Always", it's invisible until the pointer
+   (or the keyboard) is on the photo or video. The corner and "Always" come from the settings, as
+   data-ims-corner and data-ims-show on <html>. content.js marks the button the pointer is near with
+   ims-near: Instagram lays see-through boxes over its photos, so :hover can't tell. */
+.ims-slot,
+.ims-menu,
+.ims-toast {
+  --ims-accent: rgb(219, 39, 119);
+  --ims-gradient: linear-gradient(135deg, rgb(249, 115, 22), rgb(219, 39, 119) 55%, rgb(124, 58, 237));
+}
+
+.ims-slot,
+.ims-dark {
+  --ims-accent: rgb(244, 114, 182);
+}
+
+.ims-host {
+  position: relative;
+}
+
+.ims-slot {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 50;
+  width: 30px;
+  height: 30px;
+}
+
+[data-ims-corner$="right"] .ims-slot {
+  right: 10px;
+  left: auto;
+}
+
+/* Clear of Instagram's own marks along the bottom: the tags and sound buttons, a carousel's dots, and
+   a reel's caption. */
+[data-ims-corner^="bottom"] .ims-slot {
+  top: auto;
+  bottom: 52px;
+}
+
+/* In a story, clear of its header (the progress bars, the name and the pause button) and of the reply
+   box along its bottom. */
+[data-ims-corner^="top"] .ims-slot.ims-story {
+  top: 72px;
+}
+
+[data-ims-corner^="bottom"] .ims-slot.ims-story {
+  bottom: 84px;
+}
+
+/* On a profile picture or a highlight's circle: always at its bottom right, like a badge. */
+.ims-slot.ims-avatar,
+.ims-slot.ims-highlight,
+[data-ims-corner] .ims-slot.ims-avatar,
+[data-ims-corner] .ims-slot.ims-highlight {
+  top: auto;
+  left: auto;
+  right: 4%;
+  bottom: 4%;
+}
+
+.ims-slot.ims-highlight,
+[data-ims-corner] .ims-slot.ims-highlight {
+  right: -2px;
+  bottom: -2px;
+  width: 26px;
+  height: 26px;
+}
+
+.ims-slot.ims-highlight .ims-button {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+}
+
+.ims-slot.ims-highlight .ims-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.ims-slot .ims-button {
+  --ims-part: 0;
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 30px;
+  height: 30px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: rgba(15, 15, 18, 0.6);
+  box-shadow: inset 0 0 0 1px rgba(244, 114, 182, 0.6), 0 1px 6px rgba(0, 0, 0, 0.35);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.9);
+  transition: opacity 0.15s, transform 0.15s, color 0.15s, box-shadow 0.15s, border-radius 0.15s;
+}
+
+/* The gradient, faded in over the tint. */
+.ims-slot .ims-button::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--ims-gradient);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+/* A little more room to hit it. */
+.ims-slot .ims-button::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.ims-slot.ims-near .ims-button,
+.ims-slot:hover .ims-button,
+[data-ims-show="always"] .ims-slot .ims-button,
+.ims-slot.ims-open .ims-button,
+.ims-slot.ims-busy .ims-button,
+.ims-slot.ims-saved .ims-button,
+[data-ims-keyboard] .ims-slot .ims-button:focus {
+  opacity: 1;
+  transform: none;
+}
+
+/* No pointer to hover with. */
+@media (hover: none) {
+  .ims-slot .ims-button {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ims-slot .ims-button:hover,
+.ims-slot.ims-open .ims-button {
+  color: #fff;
+  box-shadow: 0 2px 10px rgba(219, 39, 119, 0.5);
+}
+
+.ims-slot .ims-button:hover::before,
+.ims-slot.ims-open .ims-button::before {
+  opacity: 1;
+}
+
+.ims-slot .ims-button:active {
+  transform: scale(0.94);
+}
+
+[data-ims-keyboard] .ims-slot .ims-button:focus,
+.ims-option:focus-visible,
+.ims-tab:focus-visible {
+  outline: 2px solid var(--ims-accent);
+  outline-offset: 2px;
+}
+
+.ims-icon {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ims-slot .ims-button .ims-icon {
+  position: relative;
+  grid-area: 1 / 1;
+}
+
+.ims-done,
+.ims-stop {
+  display: none;
+}
+
+/* While saving it's a ring that fills up, and a stop mark under the pointer. */
+.ims-ring {
+  position: absolute;
+  inset: 0;
+  display: none;
+  border-radius: 50%;
+  background: conic-gradient(var(--ims-accent) calc(var(--ims-part) * 360deg), color-mix(in srgb, var(--ims-accent) 22%, transparent) 0);
+  -webkit-mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+  mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+}
+
+.ims-busy .ims-ring {
+  display: block;
+}
+
+.ims-waiting .ims-ring {
+  background: conic-gradient(var(--ims-accent) 90deg, color-mix(in srgb, var(--ims-accent) 22%, transparent) 0);
+  animation: ims-spin 0.9s linear infinite;
+}
+
+.ims-slot.ims-busy .ims-button {
+  border-radius: 50%;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  color: #fff;
+}
+
+.ims-slot.ims-busy .ims-button::before {
+  opacity: 0;
+}
+
+.ims-busy .ims-save {
+  width: 14px;
+  height: 14px;
+}
+
+.ims-slot.ims-busy .ims-button:hover .ims-save {
+  display: none;
+}
+
+.ims-slot.ims-busy .ims-button:hover .ims-stop {
+  display: block;
+  fill: currentColor;
+}
+
+.ims-slot.ims-saved .ims-button {
+  color: #fff;
+  box-shadow: none;
+}
+
+.ims-slot.ims-saved .ims-button::before {
+  background: rgb(0, 145, 96);
+  opacity: 1;
+}
+
+.ims-saved .ims-save {
+  display: none;
+}
+
+.ims-saved .ims-done {
+  display: block;
+}
+
+@keyframes ims-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* ---------- the menu ---------- */
+
+.ims-menu,
+.ims-toast {
+  --ims-page: #fff;
+  --ims-fg: rgb(15, 20, 25);
+  --ims-muted: rgb(100, 106, 115);
+  --ims-tile: color-mix(in srgb, var(--ims-fg) 6%, transparent);
+  --ims-line: color-mix(in srgb, var(--ims-fg) 11%, transparent);
+  position: fixed;
+  z-index: 2147483000;
+  box-sizing: border-box;
+  border: 1px solid var(--ims-line);
+  background: color-mix(in srgb, var(--ims-page) 95%, var(--ims-fg));
+  color: var(--ims-fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.1);
+  font: 400 14px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+.ims-dark {
+  --ims-page: #000;
+  --ims-fg: rgb(245, 245, 245);
+  --ims-muted: rgb(168, 168, 168);
+  --ims-tile: color-mix(in srgb, var(--ims-fg) 9%, transparent);
+  --ims-line: color-mix(in srgb, var(--ims-fg) 16%, transparent);
+  background: color-mix(in srgb, var(--ims-page) 91%, var(--ims-fg));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+}
+
+.ims-menu {
+  width: 336px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: 12px;
+  border-radius: 18px;
+  overflow: auto;
+  animation: ims-in 0.14s ease-out;
+}
+
+@keyframes ims-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+
+.ims-note {
+  padding: 6px 8px;
+  color: var(--ims-muted);
+}
+
+.ims-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 2px 10px;
+}
+
+.ims-badge {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: var(--ims-gradient);
+  color: #fff;
+}
+
+.ims-badge .ims-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.ims-top-title {
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ims-count {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--ims-tile);
+  color: var(--ims-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A carousel's, a story reel's or a highlight's photos and videos. */
+.ims-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 0 -2px 12px;
+  padding: 2px 2px 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.ims-menu .ims-tab {
+  position: relative;
+  flex: none;
+  width: 52px;
+  height: 52px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: var(--ims-tile);
+  color: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  opacity: 0.65;
+  transition: opacity 0.15s, box-shadow 0.15s;
+}
+
+.ims-menu .ims-tab img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ims-tab-number {
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  min-width: 16px;
+  padding: 1px 4px;
+  box-sizing: border-box;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  font: 700 11px/1.3 inherit;
+  font-size: 11px;
+  text-align: center;
+}
+
+.ims-menu .ims-tab:hover {
+  opacity: 1;
+}
+
+.ims-menu .ims-tab .ims-tab-video {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 14px;
+  height: 14px;
+  color: #fff;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.8));
+}
+
+.ims-menu .ims-tab[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--ims-accent);
+  opacity: 1;
+}
+
+.ims-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 6px;
+  color: var(--ims-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ims-label .ims-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.ims-row {
+  display: grid;
+  grid-auto-columns: 1fr;
+  grid-auto-flow: column;
+  gap: 8px;
+}
+
+.ims-more {
+  margin-top: 8px;
+}
+
+.ims-all {
+  display: grid;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ims-line);
+}
+
+.ims-pick {
+  padding: 2px 4px 4px;
+}
+
+.ims-menu .ims-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 50px;
+  margin: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--ims-tile);
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color 0.15s, box-shadow 0.15s, transform 0.1s;
+}
+
+.ims-menu .ims-option:hover {
+  background: color-mix(in srgb, var(--ims-accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ims-accent) 65%, transparent);
+}
+
+.ims-menu .ims-option:active {
+  transform: scale(0.97);
+}
+
+/* The best size is the main choice. */
+.ims-menu .ims-best {
+  background: var(--ims-gradient);
+  color: #fff;
+}
+
+.ims-menu .ims-best:hover {
+  background: var(--ims-gradient);
+  box-shadow: 0 3px 12px color-mix(in srgb, rgb(219, 39, 119) 45%, transparent);
+}
+
+.ims-option-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ims-option-title {
+  font-weight: 700;
+}
+
+.ims-option-detail {
+  color: var(--ims-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ims-menu .ims-option-size {
+  color: var(--ims-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ims-best .ims-option-size,
+.ims-best .ims-option-detail,
+.ims-menu .ims-best.ims-with-icon .ims-icon {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.ims-menu .ims-with-icon {
+  justify-content: flex-start;
+  padding: 7px 12px;
+  text-align: left;
+}
+
+.ims-menu .ims-with-icon .ims-icon {
+  width: 20px;
+  height: 20px;
+  color: var(--ims-accent);
+}
+
+.ims-toast {
+  bottom: 32px;
+  left: 50%;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 12px 16px;
+  border-radius: 12px;
+  transform: translateX(-50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ims-slot .ims-button,
+  .ims-slot .ims-button::before,
+  .ims-option,
+  .ims-tab {
+    transition: none;
+  }
+
+  .ims-menu {
+    animation: none;
+  }
+
+  .ims-waiting .ims-ring {
+    animation-duration: 3s;
+  }
+}
