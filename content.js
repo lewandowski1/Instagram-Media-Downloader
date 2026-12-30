@@ -11,12 +11,15 @@
   const SETTINGS = globalThis.IMS_SETTINGS; // from settings.js
   const NAME = 'Instagram Media Downloader';
   const MP3_KBPS = 192; // keep in step with encode-worker.js
+  const GIF_SECONDS = 30; // keep in step with convert.js
   const TAG = 'igMediaSaver';
 
   // ---------- settings: where the button sits, and whether it waits for the pointer ----------
 
+  let settings = SETTINGS.normalize(null);
   function applySettings(saved) {
-    const { corner, show } = SETTINGS.normalize(saved);
+    settings = SETTINGS.normalize(saved);
+    const { corner, show } = settings;
     document.documentElement.dataset.imsCorner = corner;
     document.documentElement.dataset.imsShow = show;
   }
@@ -91,14 +94,28 @@
     const images = cleanSizes(it?.images);
     const videos = cleanSizes(it?.videos);
     if (!images.length && !videos.length) return null;
+    const [sharp] = cleanSizes([it.sharp]);
     return {
       pk: isPk(it.pk) ? String(it.pk) : null,
       kind: it.kind === 'video' && videos.length ? 'video' : 'photo',
       images,
       videos,
+      // The sharpest picture, with its sound apart (see page.js).
+      sharp: sharp && (it.sharp.sound === null || isCdn(it.sharp.sound)) ? { ...sharp, sound: it.sharp.sound, codec: String(it.sharp.codec).slice(0, 4) } : null,
       seconds: Number(it.seconds) || 0,
       audio: it.audio !== false,
     };
+  }
+
+  function mergeSizes(item, other) {
+    if (!other || (item.pk && other.pk && item.pk !== other.pk)) return;
+    for (const key of ['images', 'videos']) {
+      const seen = new Set(item[key].map((v) => v.url));
+      for (const v of other[key]) if (!seen.has(v.url)) item[key].push(v);
+      item[key].sort((a, b) => b.width * b.height - a.width * a.height);
+    }
+    item.sharp ??= other.sharp;
+    if (item.videos.length) item.kind = 'video';
   }
 
   function remember(data) {
@@ -108,6 +125,8 @@
       if (!items.length) continue;
       const known = media.get(raw.pk);
       if (known && known.items.length > items.length) continue; // a preview of what's already here whole
+      // The same photos again: keep every size either copy has.
+      if (known && known.items.length === items.length) items.forEach((it, i) => mergeSizes(it, known.items[i]));
       const m = {
         pk: String(raw.pk),
         code: /^[A-Za-z0-9_-]{5,60}$/.test(raw.code ?? '') ? raw.code : known?.code ?? null,
@@ -187,6 +206,7 @@
 
   // Asks Instagram, through page.js, once per thing (again only after a failure).
   const asking = new Map();
+  const answers = []; // "reel 200", "media 404" …, the last few, for the toolbar panel's details
   function askPage(what, value) {
     const key = `${what}:${value}`;
     if (!asking.has(key)) {
@@ -201,7 +221,11 @@
         waiting.set(id, done);
         window.postMessage({ [TAG]: 'ask', id, what, value }, location.origin);
       });
-      answer.then((reply) => reply.ok || asking.delete(key));
+      answer.then((reply) => {
+        answers.push(`${what} ${reply.status || 'no answer'}`);
+        if (answers.length > 12) answers.shift();
+        if (!reply.ok) asking.delete(key);
+      });
       asking.set(key, answer);
     }
     return asking.get(key);
@@ -299,6 +323,7 @@
     stop: 'M8 8h8v8H8z',
     photo: 'M4.5 4h15A1.5 1.5 0 0 1 21 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5v-13A1.5 1.5 0 0 1 4.5 4zM3 16l5-5 4 4 3-3 6 6M15.5 9a1.5 1.5 0 1 0 0-.01',
     film: 'M4.5 5h15A1.5 1.5 0 0 1 21 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5v-11A1.5 1.5 0 0 1 4.5 5zM10 9l5 3-5 3z',
+    loop: 'M4 11V9.5A3.5 3.5 0 0 1 7.5 6H20m0 0-3-3m3 3-3 3M20 13v1.5a3.5 3.5 0 0 1-3.5 3.5H4m0 0 3 3m-3-3 3-3',
     note: 'M9 18V6l11-2v12M9 18a2.8 2.8 0 1 1-5.6 0A2.8 2.8 0 0 1 9 18zm11-2a2.8 2.8 0 1 1-5.6 0A2.8 2.8 0 0 1 20 16z',
     stack: 'M7 7.5V5.5A1.5 1.5 0 0 1 8.5 4h10A1.5 1.5 0 0 1 20 5.5v10a1.5 1.5 0 0 1-1.5 1.5h-2M4.5 8h10A1.5 1.5 0 0 1 16 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 3 18.5v-9A1.5 1.5 0 0 1 4.5 8z',
     person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5a7.5 7.5 0 0 1 15 0',
@@ -315,6 +340,7 @@
   // entry: { kind: 'post' | 'story' | 'avatar' | 'highlight', host, media, slot, button, busy, cancel, ... }
 
   // The box a photo or video is drawn in: its ancestors of the same size, up to the first that's bigger.
+  // (Its parent at least, which may be bigger: then the button is placed by the photo's own outline.)
   function frameOf(node, stopAt) {
     const own = node.getBoundingClientRect();
     let frame = node.parentElement;
@@ -329,26 +355,67 @@
 
   const PLAIN_TAGS = new Set(['IMG', 'VIDEO', 'PICTURE', 'CANVAS', 'svg', 'SVG', 'BR', 'INPUT', 'TEXTAREA']);
 
-  function ensure(host, kind, node, extra = {}) {
+  // A button in `host` (or, with `floating`, over the page, outside Instagram's own elements), for the
+  // photo or video `node`. `key` is what it's kept by: the frame, or the photo itself when floating.
+  function ensure(key, host, kind, node, extra = {}) {
     if (!host || PLAIN_TAGS.has(host.tagName)) return null;
-    let entry = entries.get(host);
+    let entry = entries.get(key);
     if (entry && entry.kind !== kind) {
       if (entry.busy) return entry;
       entry.slot.remove();
-      entries.delete(host);
+      entries.delete(key);
       entry = null;
     }
     if (!entry) {
       entry = makeButton(kind, host);
-      entries.set(host, entry);
+      entry.key = key;
+      entries.set(key, entry);
     }
     entry.media = node;
     Object.assign(entry, extra);
     if (entry.slot.parentElement !== host) {
-      if (getComputedStyle(host).position === 'static') host.classList.add('ims-host');
+      if (!entry.floating && getComputedStyle(host).position === 'static') host.classList.add('ims-host');
       host.append(entry.slot);
     }
+    entry.slot.classList.toggle('ims-floating', Boolean(entry.floating));
+    position(entry);
     return entry;
+  }
+
+  // Where the button goes: the corner of the photo or video itself, wherever that is in its box.
+  function position(entry) {
+    const m = entry.media?.getBoundingClientRect();
+    if (!m?.width) return;
+    const { style } = entry.slot;
+    if (entry.floating) {
+      // A badge on the circle's bottom right, kept in step with it as the page scrolls.
+      style.left = `${Math.round(m.right - 24)}px`;
+      style.top = `${Math.round(m.bottom - 24)}px`;
+      return;
+    }
+    const h = entry.host.getBoundingClientRect();
+    const px = (v) => `${Math.round(v)}px`;
+    style.setProperty('--ims-dt', px(m.top - h.top + overlaid(entry, m)));
+    style.setProperty('--ims-dl', px(m.left - h.left));
+    style.setProperty('--ims-dr', px(h.right - m.right));
+    style.setProperty('--ims-db', px(h.bottom - m.bottom));
+  }
+
+  // How far down a strip of Instagram's own links and buttons laid over the top of the photo or video
+  // (a post's header: avatar, name, Follow) reaches, where the button would go: it goes below that.
+  function overlaid(entry, m) {
+    if (entry.kind !== 'post' || !document.documentElement.dataset.imsCorner?.startsWith('top')) return 0;
+    const right = document.documentElement.dataset.imsCorner.endsWith('right');
+    const x = right ? m.right - 25 : m.left + 25;
+    for (const e of document.elementsFromPoint(x, m.top + 25)) {
+      if (e.closest('.ims-ui, .ims-slot') || e === entry.media) continue;
+      const control = e.closest('a[href], button, [role="button"], [role="link"]');
+      if (!control || control.contains(entry.media) || !entry.host.closest('article, main, [role="dialog"]')?.contains(control)) return 0;
+      const strip = control.getBoundingClientRect();
+      const below = strip.bottom - m.top + 6;
+      return below > 0 && below < m.height * 0.4 ? below : 0;
+    }
+    return 0;
   }
 
   function makeButton(kind, host) {
@@ -384,6 +451,28 @@
   // Near enough to the screen to want a button: within a screen and a half of it, either way.
   const visible = (r) => r.width > 0 && r.height > 0 && r.bottom > -1500 && r.top < innerHeight + 1500;
 
+  // Drawn, not hidden: Instagram keeps the next story ready, see-through, behind the one showing.
+  function seen(node) {
+    for (let e = node, n = 0; e && e !== document.body && n < 25; e = e.parentElement, n++) {
+      const style = getComputedStyle(e);
+      if (style.visibility === 'hidden' || Number(style.opacity) < 0.2 || style.display === 'none') return false;
+    }
+    return true;
+  }
+
+  // The photo or video drawn on top at the middle of `node`: Instagram keeps the stories beside the one
+  // showing ready in the same place, underneath it.
+  function onTop(node) {
+    const r = node.getBoundingClientRect();
+    for (const e of document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2)) {
+      if (e.closest('.ims-ui, .ims-slot')) continue;
+      if ((e.tagName !== 'IMG' && e.tagName !== 'VIDEO') || !seen(e)) continue;
+      const q = e.getBoundingClientRect();
+      if (q.width >= r.width * 0.8 && q.height >= r.height * 0.8) return e;
+    }
+    return null;
+  }
+
   // A post's photo or video, not someone's round picture in a list of suggestions: Instagram's JSON
   // knows its file, or it's in (or is) a link to a post, or the page is a post's or the reels'.
   function postish(node, page) {
@@ -401,25 +490,31 @@
   function scan() {
     const page = where();
     const wanted = new Set();
-    const keep = (entry) => entry && wanted.add(entry.host);
+    const keep = (entry) => entry && wanted.add(entry.key);
 
     if (page.kind === 'story' || page.kind === 'highlight') {
-      // The story in front is the largest; the ones beside it are small previews.
+      // The story in front is the largest one showing; the ones beside it are small previews, and the
+      // next one waits see-through behind it.
       let best = null;
       let area = 0;
       for (const node of document.querySelectorAll('img, video')) {
         if (node.closest('.ims-ui')) continue;
         const r = node.getBoundingClientRect();
-        if (r.height < 200 || r.width < 120 || r.bottom < 0 || r.top > innerHeight) continue;
+        if (r.height < 200 || r.width < 120 || r.bottom < 0 || r.top > innerHeight || !seen(node)) continue;
         if (r.width * r.height > area) {
           area = r.width * r.height;
           best = node;
         }
       }
-      if (best) keep(ensure(frameOf(best, best.closest('section')), 'story', best, { page }));
+      if (best) {
+        best = onTop(best) ?? best;
+        const frame = frameOf(best, best.closest('section'));
+        keep(ensure(frame, frame, 'story', best, { page }));
+      }
     } else {
-      // A carousel's slides share one frame: the button goes by the slide that's showing in it.
-      const shown = new Map(); // frame -> { node, area }
+      // A carousel's slides share one frame: the button goes by the slide that's showing in it. A reel's
+      // video and its cover share one too: the one Instagram's JSON knows is the better guide.
+      const shown = new Map(); // frame -> { node, area, known }
       for (const node of document.querySelectorAll('img, video')) {
         if (node.closest('.ims-ui, header, nav')) continue;
         const r = node.getBoundingClientRect();
@@ -428,9 +523,23 @@
         const host = frameOf(node, article ?? node.closest('[role="dialog"], main'));
         const f = host.getBoundingClientRect();
         const area = Math.max(0, Math.min(r.right, f.right) - Math.max(r.left, f.left)) * Math.max(0, Math.min(r.bottom, f.bottom) - Math.max(r.top, f.top));
-        if (!shown.has(host) || area > shown.get(host).area) shown.set(host, { node, area });
+        const known = Boolean(lookUpElement(node));
+        const before = shown.get(host);
+        if (!before || area > before.area * 1.05 || (area >= before.area * 0.95 && known && !before.known)) shown.set(host, { node, area, known });
       }
-      for (const [host, { node }] of shown) keep(ensure(host, 'post', node, { page }));
+      const kept = [];
+      const order = [...shown].sort(([, a], [, b]) => Number(b.known) - Number(a.known) || b.area - a.area);
+      for (const [host, found] of order) {
+        const r = found.node.getBoundingClientRect();
+        const twin = kept.some((other) => {
+          const q = other.getBoundingClientRect();
+          const shared = Math.max(0, Math.min(r.right, q.right) - Math.max(r.left, q.left)) * Math.max(0, Math.min(r.bottom, q.bottom) - Math.max(r.top, q.top));
+          return shared >= Math.min(r.width * r.height, q.width * q.height) * 0.7;
+        });
+        if (twin) continue;
+        kept.push(found.node);
+        keep(ensure(host, host, 'post', found.node, { page }));
+      }
     }
 
     if (page.kind === 'profile') {
@@ -445,9 +554,13 @@
           best = img;
         }
       }
-      if (best) keep(ensure(frameOf(best, header), 'avatar', best, { username: page.username }));
+      if (best) {
+        const frame = frameOf(best, header);
+        keep(ensure(frame, frame, 'avatar', best, { username: page.username }));
+      }
 
-      // Highlights: a link to them, or a cover Instagram's JSON knows.
+      // Highlights: a link to them, or a cover Instagram's JSON knows. Their circles are Instagram's own
+      // buttons, so the button floats over the page instead of going inside one.
       for (const img of document.querySelectorAll('main img')) {
         if (img === best || img.closest('.ims-ui')) continue;
         const r = img.getBoundingClientRect();
@@ -455,42 +568,77 @@
         const link = img.closest('a[href*="/stories/highlights/"]');
         const id = link ? `highlight:${link.getAttribute('href').match(/highlights\/(\d{1,25})/)?.[1]}` : addressesOf(img).map((u) => byCover.get(fileOf(u))).find(Boolean);
         if (!id || !/^highlight:\d+$/.test(id)) continue;
-        keep(ensure(frameOf(img, link ?? img.closest('li') ?? img.parentElement?.parentElement), 'highlight', img, { id, username: page.username }));
+        keep(ensure(img, document.body, 'highlight', img, { id, username: page.username, floating: true }));
       }
     }
 
-    for (const [host, entry] of entries) {
-      if (wanted.has(host) && host.isConnected) continue;
+    for (const [key, entry] of entries) {
+      if (wanted.has(key) && key.isConnected) continue;
       if (entry.busy) continue; // finishes first; the toast says how it went
       entry.slot.remove();
-      entries.delete(host);
-      if (menu?.entry === entry) closeMenu();
+      entries.delete(key);
     }
     document.documentElement.classList.toggle('ims-on-dark', isDark());
-    if (menu && !menu.entry.button.isConnected) closeMenu();
+    follow();
     near(lastPointer);
   }
 
   // Showing the button while the pointer is on its photo or video. Instagram lays see-through boxes over
   // its photos (for double-click likes, tags and the like), so this goes by where the pointer is, not
-  // by what it's over.
+  // by what it's over. A button under one of Instagram's bars that stay put (the one along the top of
+  // the feed, when the post is scrolled up under it) is hidden.
   let lastPointer = null;
   let nearTimer = null;
+  let nearAt = 0;
   function near(point) {
+    nearAt = performance.now();
+    const always = settings.show === 'always';
     for (const entry of entries.values()) {
-      const r = entry.host.getBoundingClientRect();
+      if (entry.floating) position(entry);
+      const r = entry.media?.isConnected ? entry.media.getBoundingClientRect() : entry.host.getBoundingClientRect();
       const on = Boolean(point) && point.x >= r.left && point.x <= r.right && point.y >= r.top && point.y <= r.bottom;
       entry.slot.classList.toggle('ims-near', on);
+      const showing = on || always || entry.busy || menu?.entry === entry;
+      entry.slot.classList.toggle('ims-covered', showing && covered(entry));
     }
   }
-  document.addEventListener('pointermove', (e) => {
-    lastPointer = { x: e.clientX, y: e.clientY };
+
+  function covered(entry) {
+    const r = entry.button.getBoundingClientRect();
+    if (!r.width) return false;
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    if (y < 0 || y > innerHeight || x < 0 || x > innerWidth) return true;
+    if (entry.floating) return false;
+    for (const e of document.elementsFromPoint(x, y)) {
+      if (e.closest('.ims-ui, .ims-slot')) continue;
+      // Something else of Instagram's on top. Only a bar that stays put as the page scrolls counts: a
+      // post's own see-through boxes and overlays don't.
+      const post = entry.host.closest('article, [role="dialog"]');
+      if (post?.contains(e)) return false; // the post's own header, laid over its video
+      for (let a = e; a && a !== document.body; a = a.parentElement) {
+        if (a.contains(entry.host)) return false;
+        const { position } = getComputedStyle(a);
+        if (position === 'fixed' || position === 'sticky') return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // At once for the first move, then at most every 40 ms, and once more after the last.
+  function track(e) {
+    if (e) lastPointer = { x: e.clientX, y: e.clientY };
+    if (performance.now() - nearAt > 40) return near(lastPointer);
     if (nearTimer) return;
     nearTimer = setTimeout(() => {
       nearTimer = null;
       near(lastPointer);
     }, 40);
-  }, { passive: true, capture: true });
+  }
+  document.addEventListener('pointermove', track, { passive: true, capture: true });
+  document.addEventListener('pointerover', track, { passive: true, capture: true });
+  window.addEventListener('scroll', () => track(null), { passive: true, capture: true });
   document.addEventListener('pointerleave', () => {
     lastPointer = null;
     near(null);
@@ -503,7 +651,7 @@
   // own links, then by the page's address.
   function postOf(entry) {
     const node = entry.media;
-    const hit = lookUpElement(node);
+    const hit = lookUpElement(node) ?? coverOf(entry);
     if (hit && media.has(hit.pk)) return { pk: hit.pk, index: hit.index };
     const codes = [];
     const around = node.closest('a[href]');
@@ -526,6 +674,27 @@
     if (!code) return null;
     const pk = byCode.get(code) ?? pkOfCode(code);
     return pk ? { pk, code, index: hit?.pk === pk ? hit.index : null } : null;
+  }
+
+  // A video plays from a blob address, which says nothing; the still Instagram shows before it plays
+  // usually sits beside it, in the same frame, and its file is known.
+  function coverOf(entry) {
+    const m = entry.media.getBoundingClientRect();
+    for (const box of [entry.host, entry.host.parentElement, entry.host.parentElement?.parentElement]) {
+      if (!box) continue;
+      const b = box.getBoundingClientRect();
+      if (b.width * b.height > m.width * m.height * 2.5) break; // that's beyond this post
+      for (const other of box.querySelectorAll('img, video')) {
+        if (other === entry.media || other.closest('.ims-ui')) continue;
+        // In the same place as the video (a carousel's other slides are beside it, not under it).
+        const r = other.getBoundingClientRect();
+        const shared = Math.max(0, Math.min(r.right, m.right) - Math.max(r.left, m.left)) * Math.max(0, Math.min(r.bottom, m.bottom) - Math.max(r.top, m.top));
+        if (shared < m.width * m.height * 0.6) continue;
+        const hit = lookUpElement(other);
+        if (hit) return hit;
+      }
+    }
+    return null;
   }
 
   // On the reels page each reel fills the screen; the address names the one in view.
@@ -558,40 +727,78 @@
     return post.items.length === 1 ? 0 : null;
   }
 
-  // Which of a reel's stories is showing: by file name, by the story's pk in the address, else by the
-  // progress bars along its top (full ones are behind, the filling one is this one).
+  // Which of a reel's stories is showing. The address names it for a story, not for a highlight. A photo
+  // on top with no video playing there is what's being looked at, so its file says which. Otherwise the
+  // progress bars do (a video plays from a blob, and the still under it can be a neighbour's).
+  // A wrong guess would save the wrong one without a word, so without a sure answer the menu asks which.
   function storyIndex(entry, reel) {
-    const hit = lookUpElement(entry.media);
-    if (hit) {
-      const at = reel.items.indexOf(hit.pk);
-      if (at >= 0) return at;
-    }
     const page = where();
-    if (page.pk) {
-      const at = reel.items.indexOf(page.pk);
-      if (at >= 0) return at;
-    }
-    return progressIndex(entry.host, reel.items.length);
+    const bars = progressIndex(entry.host, reel.items.length);
+    const hit = lookUpElement(entry.media);
+    const file = hit ? reel.items.indexOf(hit.pk) : -1;
+    const pick = (index, source) => {
+      picked = { kind: entry.kind, page: page.kind, index, of: reel.items.length, source, bars, file };
+      return index;
+    };
+    const address = page.pk ? reel.items.indexOf(page.pk) : -1;
+    if (address >= 0) return pick(address, 'address');
+    if (file >= 0 && entry.media.tagName === 'IMG' && !videoOver(entry.media)) return pick(file, 'photo');
+    if (bars?.sure) return pick(bars.index, 'progress bars');
+    if (file >= 0) return pick(file, 'file');
+    return bars?.index != null ? pick(bars.index, 'full bars') : pick(null, 'unknown');
   }
 
+  // A video drawn in the same place as this photo.
+  function videoOver(node) {
+    const r = node.getBoundingClientRect();
+    const [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
+    return [...document.querySelectorAll('video')].some((video) => {
+      const q = video.getBoundingClientRect();
+      return q.left < x && q.right > x && q.top < y && q.bottom > y && seen(video);
+    });
+  }
+
+  // The progress bars along the top of a story: a row of thin bars, one per story, across most of it.
+  // The ones behind are full and the one playing is filling: a part-filled bar is a sure sign. With
+  // full ones only, it's the next one, about to start. With none filled at all, they can't be read.
   function progressIndex(host, count) {
-    if (count < 2) return 0;
+    if (count < 2) return count === 1 ? { index: 0, sure: true } : null;
+    const frame = host.getBoundingClientRect();
     const root = host.closest('section') ?? host.parentElement?.parentElement ?? document.body;
     for (const row of root.querySelectorAll('div')) {
-      if (row.childElementCount !== count) continue;
-      const bars = [...row.children].map((bar) => ({ bar, r: bar.getBoundingClientRect() }));
-      if (!bars.every(({ r }) => r.height > 0 && r.height <= 5 && r.width >= 4)) continue;
-      let full = 0;
-      for (const { bar, r } of bars) {
-        const fill = bar.firstElementChild?.getBoundingClientRect();
-        const part = fill && r.width ? fill.width / r.width : 0;
-        if (part >= 0.98) full++;
-        else if (part > 0.01) return bars.findIndex((b) => b.bar === bar);
-        else break;
-      }
-      return Math.min(full, count - 1);
+      if (row.childElementCount !== count || row.closest('.ims-ui')) continue;
+      const r = row.getBoundingClientRect();
+      if (r.width < frame.width * 0.5 || r.height > 20 || r.top < frame.top - 60 || r.top > frame.top + 90) continue;
+      const bars = [...row.children];
+      if (!bars.every((bar) => {
+        const q = bar.getBoundingClientRect();
+        return q.height > 0 && q.height <= 20 && q.width >= 1.5; // a highlight can have a hundred
+      })) continue;
+      const parts = bars.map(filled);
+      const last = parts.findLastIndex((part) => part > 0.01);
+      if (last < 0) return { index: null, sure: false };
+      if (parts[last] < 0.98) return { index: last, sure: true };
+      return { index: last + 1 < count ? last + 1 : null, sure: false };
     }
     return null;
+  }
+
+  // How much of a bar is filled: its widest solid part (the track under it is see-through). A finished
+  // bar can be solid itself, with nothing in it. A part can also be slid in from the side, so only what
+  // lies inside the bar counts.
+  function filled(bar) {
+    const box = bar.getBoundingClientRect();
+    let most = 0;
+    for (const part of [bar, ...bar.querySelectorAll('*')]) {
+      const style = getComputedStyle(part);
+      const colour = style.backgroundColor;
+      let alpha = /^rgba/.test(colour) ? Number(colour.match(/([\d.]+)\)$/)?.[1] ?? 0) : /^rgb\(/.test(colour) ? 1 : 0;
+      for (let e = part; alpha && e; e = e === bar ? null : e.parentElement) alpha *= Number(getComputedStyle(e).opacity);
+      if (alpha < 0.7) continue;
+      const r = part.getBoundingClientRect();
+      most = Math.max(most, Math.min(r.right, box.right) - Math.max(r.left, box.left));
+    }
+    return box.width ? most / box.width : 0;
   }
 
   function reelOfUser(username) {
@@ -610,13 +817,25 @@
         found = { ...found, ...(postOf(entry) ?? {}) };
       }
       const post = media.get(found.pk);
-      if (!post) return { error: "Couldn't load this post from Instagram. Reload the page and try again." };
+      if (!post) {
+        // Signed out, Instagram only hands a post over on the post's own page.
+        if (found.code && where().code !== found.code) {
+          return { error: "Instagram didn't hand over this post from here. Open it, then use the button on it.", open: `/p/${found.code}/`, opens: 'Open the post' };
+        }
+        return { error: "Couldn't load this post from Instagram. Reload the page and try again." };
+      }
+      const index = found.index ?? carouselIndex(entry, post);
+      if (index != null) addShown(entry.media, post.items[index]);
       const user = post.user?.username ?? 'instagram';
       const base = `${user}_${post.code ?? post.pk}`;
       return {
         title: post.story ? 'Download story' : post.items.length > 1 ? 'Download post' : post.items[0].kind === 'video' ? 'Download video' : 'Download photo',
         items: post.items,
-        index: found.index ?? carouselIndex(entry, post),
+        index,
+        now: (at) => {
+          const again = postOf(at);
+          return again?.pk === post.pk ? again.index ?? carouselIndex(at, post) : null;
+        },
         single: (i) => (post.items.length > 1 ? `${base}_${i + 1}` : base),
         folder: base,
         all: 'All in this post',
@@ -656,10 +875,17 @@
       const highlight = reel.id.startsWith('highlight:');
       const title = highlight ? safe(reel.title || highlights.get(reel.id)?.title || 'highlight') : '';
       const day = new Date().toISOString().slice(0, 10);
+      const order = { ...reel, items: items.map((m) => m.pk) };
       return {
         title: highlight ? `Download highlight${reel.title ? `: ${reel.title}` : ''}` : 'Download story',
         items: items.map((m) => m.items[0]),
-        index: storyIndex(entry, { ...reel, items: items.map((m) => m.pk) }),
+        index: storyIndex(entry, order),
+        now: (at) => storyIndex(at, order),
+        // Still this person's stories, or this highlight: Instagram moves on to the next by itself.
+        same: () => {
+          const here = where();
+          return here.kind === page.kind && here.id === page.id && here.username === page.username;
+        },
         single: (i) => (highlight ? `${user}_${title}_${i + 1}` : `${user}_story_${items[i].pk}`),
         folder: highlight ? `${user}_${title}` : `${user}_stories_${day}`,
         all: highlight ? 'The whole highlight' : `All of ${user}'s stories`,
@@ -671,7 +897,13 @@
         await askPage('reel', entry.id);
         reel = reels.get(entry.id);
       }
-      if (!reel) return { error: "Couldn't load this highlight from Instagram. Open it and try again." };
+      if (!reel) {
+        return {
+          error: "Instagram didn't hand over this highlight from here. Open it, then use the button on it.",
+          open: `/stories/highlights/${entry.id.split(':')[1]}/`,
+          opens: 'Open the highlight',
+        };
+      }
       const items = reel.items.map((pk) => media.get(pk)).filter(Boolean);
       const user = reel.user?.username ?? entry.username ?? 'instagram';
       const name = reel.title || highlights.get(entry.id)?.title || '';
@@ -704,6 +936,21 @@
     };
   }
 
+  // The sizes the page itself offers for a photo (its srcset), when they're larger than the JSON's: a
+  // copy of the post that came as a preview may list only small ones.
+  function addShown(node, item) {
+    if (node?.tagName !== 'IMG' || !item?.images.length) return;
+    const file = fileOf(item.images[0].url);
+    const best = item.images[0];
+    for (const part of (node.getAttribute('srcset') ?? '').split(',')) {
+      const [url, w] = part.trim().split(/\s+/);
+      const width = parseInt(w, 10);
+      if (!url || !width || !isCdn(url) || fileOf(url) !== file || item.images.some((v) => v.url === url)) continue;
+      item.images.push({ url, width, height: best.width ? Math.round((best.height * width) / best.width) : 0 });
+    }
+    item.images.sort((a, b) => b.width * b.height - a.width * a.height);
+  }
+
   // Hovering the button asks Instagram ahead of the click, for posts the page's JSON didn't bring.
   function prefetch(entry) {
     if (entry.kind !== 'post' || cutOff()) return;
@@ -717,7 +964,11 @@
 
   // ---------- the menu ----------
 
-  let menu = null; // { entry, root, d, index }
+  // { entry, root, d, selected, chosen, last, tabs, count, body, frame, lost, offers, held }. `selected` holds
+  // the numbers of the photos and videos picked, from 0. Until someone picks for themselves (`chosen`),
+  // it's the one showing. `frame` is the box a carousel's slides move along in, `lost` is since when the
+  // menu's button has been gone, and `offers` which sizes of a video it shows.
+  let menu = null;
 
   function pageColour() {
     for (const node of [document.body, document.documentElement]) {
@@ -732,18 +983,34 @@
     return r * 0.299 + g * 0.587 + b * 0.114 < 128;
   }
 
-  // Up to three sizes of a video, largest first: Original, Medium, Low.
+  // An MP4 with its real width and height, once its file has said them (see loadSizes()).
+  function measured(v) {
+    const file = files.get(v.url);
+    return file?.width ? { ...v, width: file.width, height: file.height } : v;
+  }
+
+  // Up to three sizes of a video, largest first: Original, Medium, Low. Instagram often lists one file
+  // several times over. In front of them comes the picture with its sound apart, when that's sharper: it
+  // nearly always is at more than 720p, and otherwise the files' own sizes tell.
   const NAMES = [[], ['Original'], ['Original', 'Low'], ['Original', 'Medium', 'Low']];
+  const SHARPER = [[], ['Standard'], ['Standard', 'Low']];
   function videoSizes(item) {
     const seen = new Set();
-    const list = item.videos.filter((v) => {
-      const key = v.width && v.height ? `${v.width}x${v.height}` : v.url;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
+    const list = item.videos.map(measured).filter((v) => {
+      const keys = [fileOf(v.url) ?? v.url, v.width && v.height ? `${v.width}x${v.height}` : ''].filter(Boolean);
+      const known = keys.some((key) => seen.has(key));
+      keys.forEach((key) => seen.add(key));
+      return !known;
     });
-    const picked = list.length <= 3 ? list : [list[0], list[Math.floor(list.length / 2)], list[list.length - 1]];
-    return picked.map((v, i) => [NAMES[picked.length][i], v]);
+    const { sharp } = item;
+    const lines = sharp && Math.min(sharp.width, sharp.height);
+    const most = Math.max(0, ...list.map((v) => v.width * v.height));
+    const better = sharp && (most ? sharp.width * sharp.height > most : lines > 720);
+    const room = better ? 2 : 3;
+    const picked = list.length <= room ? list : room === 2 ? [list[0], list.at(-1)] : [list[0], list[Math.floor(list.length / 2)], list.at(-1)];
+    const names = (better ? SHARPER : NAMES)[picked.length];
+    const sizes = picked.map((v, i) => [names[i], v]);
+    return better ? [[lines >= 2160 ? '4K' : lines >= 1080 ? 'Full HD' : 'Sharpest', sharp], ...sizes] : sizes;
   }
 
   function extensionOf(url, kind) {
@@ -764,13 +1031,21 @@
 
   // ---------- file sizes ----------
 
-  const fileSizes = new Map(); // address -> bytes, or null when Instagram didn't say
+  const files = new Map(); // address -> { bytes, width, height }, or null when Instagram didn't say
+  const measuring = new Map(); // address -> the promise of that, while it's on its way
 
-  async function loadSizes(urls) {
-    const needed = [...new Set(urls)].filter((url) => !fileSizes.has(url));
-    if (!needed.length) return;
-    const answer = await ask({ type: 'sizes', urls: needed }).catch(() => null);
-    needed.forEach((url, i) => fileSizes.set(url, answer?.[i] ?? null));
+  function loadSizes(urls) {
+    const needed = [...new Set(urls)].filter((url) => !files.has(url) && !measuring.has(url));
+    if (needed.length) {
+      const answer = ask({ type: 'sizes', urls: needed }).catch(() => null).then((said) => {
+        needed.forEach((url, i) => {
+          files.set(url, said?.[i] ?? null);
+          measuring.delete(url);
+        });
+      });
+      for (const url of needed) measuring.set(url, answer);
+    }
+    return Promise.all(urls.map((url) => measuring.get(url)));
   }
 
   function megabytes(bytes) {
@@ -783,8 +1058,8 @@
 
   function showSizes() {
     for (const line of menu?.root.querySelectorAll('[data-size-of]') ?? []) {
-      const known = fileSizes.get(line.dataset.sizeOf);
-      line.textContent = known === undefined ? '…' : megabytes(known);
+      const parts = line.dataset.sizeOf.split(' ').map((url) => files.get(url));
+      line.textContent = parts.includes(undefined) ? '…' : parts.includes(null) ? '' : megabytes(parts.reduce((sum, file) => sum + file.bytes, 0));
     }
   }
 
@@ -802,12 +1077,14 @@
     root.style.setProperty('--ims-page', pageColour());
     root.setAttribute('role', 'dialog');
     root.setAttribute('aria-label', 'Download');
-    menu = { entry, root, d: null, index: null };
+    menu = { entry, root, d: null, selected: new Set(), chosen: false, last: null, frame: frameOfSlides(entry), lost: 0, offers: '' };
     entry.slot.classList.add('ims-open');
     entry.button.setAttribute('aria-expanded', 'true');
     for (const type of ['click', 'mousedown', 'pointerdown', 'mouseup', 'pointerup', 'keyup', 'keypress', 'wheel']) {
       root.addEventListener(type, (e) => e.stopPropagation());
     }
+    // Space selects a thumbnail when it's pressed (below); letting go of it isn't a click as well.
+    root.addEventListener('keyup', (e) => e.key === ' ' && e.target.matches('.ims-tab') && e.preventDefault());
     document.body.append(root);
     root.append(el('div', 'ims-note', 'Looking it up…'));
     place();
@@ -820,86 +1097,338 @@
     }
     if (menu?.root !== root) return;
     if (d.error || !d.items?.length) {
-      root.replaceChildren(el('div', 'ims-note', d.error ?? 'Nothing to save here yet. Reload the page and try again.'));
+      const said = d.error ?? 'Nothing to save here yet. Reload the page and try again.';
+      lastError = `${entry.kind} on ${where().kind}: ${said}`;
+      root.replaceChildren(el('div', 'ims-note', said));
+      if (d.open) {
+        const box = el('div', 'ims-section');
+        option(box, d.opens, null, ICONS.stack, null, () => goTo(entry, d.open));
+        root.append(box);
+      }
       place();
       return;
     }
     menu.d = d;
-    show(d.index);
+    build();
+    select(d.index == null ? [] : [d.index]);
+    hold();
     root.querySelector('.ims-option')?.focus({ preventScroll: true, focusVisible: false });
-    const urls = d.items.flatMap((item) => (item.kind === 'video' ? videoSizes(item).map(([, v]) => v.url) : [item.images[0].url]));
+    // A handful are ready before they're picked; a long highlight's come as they are.
+    if (d.items.length <= 10) loadSizesOf(d.items);
+    // Stories move along by themselves, and nothing on the page need change that scan() would notice.
+    const following = setInterval(() => (menu?.root === root ? follow() : clearInterval(following)), 400);
+  }
+
+  // Instagram's pause button in an open story, while the story plays: known by its drawing, as its name
+  // changes with the language.
+  function pauseButton(media) {
+    const box = media.getBoundingClientRect();
+    for (const path of document.querySelectorAll('svg path')) {
+      const icon = path.ownerSVGElement;
+      if (!/^M15 1c-3\.3 0-6 1\.3-6 3v40/.test(path.getAttribute('d')) && !/^pause$/i.test(icon.getAttribute('aria-label'))) continue;
+      const r = icon.getBoundingClientRect();
+      if (r.width && r.left > box.left && r.right < box.right && r.top > box.top && r.top < box.top + 120) return icon.closest('button, [role="button"]');
+    }
+    return null;
+  }
+
+  // A story stands still while its menu is open: else the next one comes along mid-choice, and after the
+  // last one Instagram closes the stories, menu and all. Once for each, so pressing play still plays it.
+  // Not before it's known which one is showing: that's told by its progress bar, which has to have begun.
+  function hold() {
+    const { entry, held, d } = menu;
+    if (entry.kind !== 'story' || !entry.media || held?.media === entry.media) return;
+    if (!d || (d.now && d.items.length > 1 && d.now(entry) == null)) return;
+    const button = pauseButton(entry.media);
+    if (!button) return; // not drawn yet, or paused already
+    button.click();
+    menu.held = { media: entry.media, button };
+  }
+
+  // Lets it go on, unless it does already.
+  function letGo({ held }) {
+    if (held?.button.isConnected && held.media.isConnected && !pauseButton(held.media)) held.button.click();
+  }
+
+  // Opens a highlight as a click on its circle does, and its menu with it. The page stays, so from then on
+  // the others can be had from their circles: Instagram has shown how it asks for them (see page.js).
+  async function goTo(entry, path) {
+    if (entry.kind !== 'highlight' || !entry.media?.isConnected) return location.assign(path);
+    entry.media.click();
+    for (let tries = 0; tries < 60; tries++) {
+      await new Promise((r) => setTimeout(r, 100));
+      if (menu) return; // they're elsewhere already
+      if (location.pathname !== path) {
+        if (tries < 25) continue;
+        return location.assign(path);
+      }
+      const story = [...entries.values()].find((other) => other.kind === 'story' && other.button.isConnected);
+      if (story && reels.has(entry.id)) return openMenu(story);
+    }
+  }
+
+  function loadSizesOf(items) {
+    const { root } = menu;
+    const urls = items.flatMap((item) => (item.kind === 'video' ? videoSizes(item).flatMap(([, v]) => [v.url, v.sound]) : [item.images[0]?.url])).filter(Boolean);
     loadSizes(urls.slice(0, 24)).then(() => {
-      if (menu?.root === root) showSizes();
+      if (menu?.root !== root) return;
+      if (menu.offers === offers()) showSizes();
+      else select(menu.selected); // the files turned out to be of other sizes than the page said
     });
   }
 
-  // The menu for one photo or video, with the others (of a carousel, a story reel or a highlight) as
-  // thumbnails above, and "All" below.
-  function show(index) {
-    const { d, root, entry } = menu;
-    menu.index = index;
-    const many = d.items.length > 1;
-    const item = index == null ? null : d.items[index];
+  // What the menu offers of the one video that's picked, to notice when that changes.
+  function offers() {
+    const [i] = menu.selected;
+    const item = menu.selected.size === 1 ? menu.d.items[i] : null;
+    return item?.kind === 'video' ? JSON.stringify(videoSizes(item)) : '';
+  }
 
+  // While the menu is open, the photo or video showing stays the one selected, until someone picks for
+  // themselves. Not with the pointer on the menu: then it would change under a click on its way.
+  function follow() {
+    if (!menu) return;
+    const { d, root } = menu;
+    if (d?.same && !d.same()) return closeMenu(); // on to someone else's stories
+    const button = buttonNow();
+    if (button) {
+      menu.lost = 0;
+      if (button !== menu.entry) moveMenu(button);
+    } else if (!menu.entry.button.isConnected) {
+      // Instagram may still be drawing the next story, or sliding the carousel on.
+      menu.lost ||= Date.now();
+      if (!d || !(menu.entry.kind === 'story' || menu.frame?.isConnected) || Date.now() - menu.lost > 1500) closeMenu();
+      return;
+    }
+    hold();
+    if (!d?.now || menu.chosen || d.items.length < 2 || root.matches(':hover')) return;
+    const at = d.now(menu.entry);
+    if (at == null || (menu.selected.size === 1 && menu.selected.has(at))) return;
+    select([at]);
+  }
+
+  // The button the menu belongs at now: a story's is drawn anew with each story, and each of a carousel's
+  // slides can have its own. Null while there's none, or while the slides are still moving.
+  function buttonNow() {
+    const { entry, d, frame } = menu;
+    if (entry.kind === 'story') return entry.button.isConnected ? entry : d && [...entries.values()].find((other) => other.kind === 'story') || null;
+    if (!frame?.isConnected) return entry.button.isConnected ? entry : null;
+    const box = frame.getBoundingClientRect();
+    return [...entries.values()].find((other) => {
+      if (other.kind !== 'post' || !frame.contains(other.host) || !other.media.isConnected) return false;
+      const r = other.media.getBoundingClientRect();
+      return Math.abs(r.left + r.width / 2 - (box.left + box.width / 2)) < r.width * 0.1;
+    }) ?? null;
+  }
+
+  // The box a carousel's slides move along in: the one around them that cuts off what's outside it.
+  function frameOfSlides(entry) {
+    for (let e = entry.kind === 'post' ? entry.media.closest('li')?.parentElement : null; e && e !== document.body; e = e.parentElement) {
+      if (e.tagName === 'ARTICLE' || e.tagName === 'MAIN') return null;
+      if (getComputedStyle(e).overflowX !== 'visible') return e;
+    }
+    return null;
+  }
+
+  // Whether this is Instagram's own Next or Back: a button halfway up either side of the carousel, or
+  // beside a story. By where it is, because its name is in the user's language.
+  function isStep(target) {
+    const button = target.closest?.('button, [role="button"]');
+    if (!button || !menu.d || (menu.entry.kind === 'post' && !menu.frame)) return false;
+    const box = (menu.frame ?? menu.entry.media).getBoundingClientRect();
+    const b = button.getBoundingClientRect();
+    const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
+    const side = Math.min(Math.abs(x - box.left), Math.abs(x - box.right));
+    const inside = x > box.left && x < box.right;
+    return b.width < box.width * 0.4 && Math.abs(y - (box.top + box.height / 2)) < box.height * 0.15 && side < (inside ? 70 : menu.entry.kind === 'story' ? 110 : 0);
+  }
+
+  // The same menu at another button: the one on the next story, or on a carousel's next slide.
+  function moveMenu(entry) {
+    menu.entry.slot.classList.remove('ims-open');
+    menu.entry.button.setAttribute('aria-expanded', 'false');
+    menu.entry = entry;
+    entry.slot.classList.add('ims-open');
+    entry.button.setAttribute('aria-expanded', 'true');
+    if (menu.d) select(menu.selected); // its choices start their downloads from the new button
+  }
+
+  // The part of the menu that stays: its title, and the photos and videos of a carousel, a story reel or
+  // a highlight as thumbnails. A few are in a row; more are in a grid of four across.
+  const IN_A_ROW = 5;
+  function build() {
+    const { d, root } = menu;
     const top = el('div', 'ims-top');
     const badge = el('span', 'ims-badge');
     badge.append(svg(ICONS.save, 'ims-icon'));
-    top.append(badge, el('span', 'ims-top-title', d.title));
-    if (many) top.append(el('span', 'ims-count', index == null ? String(d.items.length) : `${index + 1} / ${d.items.length}`));
-    else if (item?.kind === 'video' && item.seconds) top.append(el('span', 'ims-count', clock(item.seconds)));
-    const parts = [top];
-
-    if (many) {
-      const tabs = el('div', 'ims-tabs');
-      d.items.forEach((other, i) => {
-        const tab = el('button', 'ims-tab');
-        tab.type = 'button';
-        tab.setAttribute('aria-pressed', String(i === index));
-        tab.setAttribute('aria-label', `${other.kind === 'video' ? 'Video' : 'Photo'} ${i + 1} of ${d.items.length}`);
-        const thumb = [...other.images].reverse().find((v) => v.width >= 150) ?? other.images[0];
-        if (thumb) {
-          const img = el('img');
-          img.src = thumb.url;
-          img.alt = '';
-          img.loading = 'lazy';
-          img.decoding = 'async';
-          img.addEventListener('error', () => img.remove());
-          tab.append(img);
-        }
-        if (other.kind === 'video') tab.append(svg(ICONS.film, 'ims-icon ims-tab-video'));
-        tab.append(el('span', 'ims-tab-number', String(i + 1)));
-        tab.addEventListener('click', () => {
-          show(i);
-          menu?.root.querySelectorAll('.ims-tab')[i]?.focus({ preventScroll: true });
-        });
-        tabs.append(tab);
-      });
-      parts.push(tabs);
+    menu.count = el('span', 'ims-count');
+    top.append(badge, el('span', 'ims-top-title', d.title), menu.count);
+    menu.body = el('div', 'ims-body');
+    menu.tabs = null;
+    if (d.items.length > 1) {
+      menu.tabs = el('div', `ims-tabs${d.items.length > IN_A_ROW ? ' ims-grid' : ''}`);
+      menu.tabs.setAttribute('role', 'group');
+      menu.tabs.setAttribute('aria-label', 'Photos and videos');
+      menu.tabs.append(...d.items.map(thumbnail));
     }
+    root.replaceChildren(...[top, menu.tabs, menu.body].filter(Boolean));
+  }
 
-    if (item) parts.push(formats(entry, d, item, index, !many || index != null));
-    else parts.push(el('div', 'ims-note ims-pick', 'Pick one above, or save them all.'));
+  function picture(item) {
+    const thumb = [...item.images].reverse().find((v) => v.width >= 150) ?? item.images[0];
+    if (!thumb) return null;
+    const img = el('img');
+    img.src = thumb.url;
+    img.alt = '';
+    img.decoding = 'async';
+    img.addEventListener('error', () => img.remove());
+    return img;
+  }
 
+  // A click picks one; its tick adds it to the others, or takes it out.
+  function thumbnail(item, i) {
+    const { length } = menu.d.items;
+    const what = `${item.kind === 'video' ? 'Video' : 'Photo'} ${i + 1} of ${length}`;
+    const cell = el('div', 'ims-cell');
+    const tab = el('button', 'ims-tab');
+    tab.type = 'button';
+    tab.setAttribute('aria-label', what);
+    const img = picture(item);
+    if (img) {
+      img.loading = 'lazy';
+      tab.append(img);
+    }
+    if (item.kind === 'video') tab.append(svg(ICONS.film, 'ims-icon ims-tab-video'));
+    tab.append(el('span', 'ims-tab-number', String(i + 1)));
+    const tick = el('button', 'ims-tick');
+    tick.type = 'button';
+    tick.tabIndex = -1; // with the keyboard, Space on the thumbnail does this
+    tick.title = 'Select several';
+    tick.setAttribute('role', 'checkbox');
+    tick.setAttribute('aria-label', `Select ${what}`);
+    tick.append(svg(ICONS.done, 'ims-icon'));
+    tab.addEventListener('click', (e) => {
+      if (e.shiftKey) choose(i, 'range');
+      else choose(i, e.ctrlKey || e.metaKey || menu.selected.size > 1 ? 'toggle' : 'only');
+    });
+    tick.addEventListener('click', (e) => choose(i, e.shiftKey ? 'range' : 'toggle'));
+    cell.append(tab, tick);
+    return cell;
+  }
+
+  // Someone's own pick, which stays as it is from then on.
+  function choose(i, how) {
+    const next = new Set(how === 'only' ? [] : menu.selected);
+    if (how === 'toggle' && next.has(i)) next.delete(i);
+    else next.add(i);
+    if (how === 'range') {
+      const from = menu.last ?? [...menu.selected][0] ?? i;
+      for (let n = Math.min(from, i); n <= Math.max(from, i); n++) next.add(n);
+    }
+    menu.chosen = true;
+    menu.last = i;
+    select(next);
+  }
+
+  // The rest of the menu, for what's selected: one with its formats, several together, or none yet. And
+  // "All" below.
+  function select(indexes) {
+    const { d, entry, root, tabs, body, count } = menu;
+    const picks = [...indexes].sort((a, b) => a - b);
+    const many = d.items.length > 1;
+    menu.selected = new Set(picks);
+    menu.offers = offers();
+    const item = picks.length === 1 ? d.items[picks[0]] : null;
+
+    count.textContent =
+      picks.length > 1 ? `${picks.length} of ${d.items.length}`
+      : many ? (item ? `${picks[0] + 1} / ${d.items.length}` : String(d.items.length))
+      : item?.kind === 'video' && item.seconds ? clock(item.seconds)
+      : '';
+    count.hidden = !count.textContent;
+    [...(tabs?.children ?? [])].forEach((cell, i) => {
+      const on = menu.selected.has(i);
+      cell.classList.toggle('ims-on', on);
+      cell.firstChild.setAttribute('aria-pressed', String(on));
+      cell.lastChild.setAttribute('aria-checked', String(on));
+    });
+
+    const into = settings.save === 'ask' ? 'as one ZIP' : 'into one folder';
+    const batch = (numbers) => ({
+      kind: 'batch',
+      files: numbers.map((i) => {
+        const best = bestFile(d.items[i]);
+        return { url: best.url, name: `${d.folder}/${d.single(i)}.${extensionOf(best.url, d.items[i].kind)}` };
+      }),
+    });
+    const parts = [];
+    if (item) parts.push(formats(entry, d, item, picks[0]));
+    else if (picks.length) parts.push(several(picks, `${tally(picks.map((i) => d.items[i]))}, ${into}`, batch));
+    else parts.push(el('div', 'ims-note ims-pick', 'Pick one or more above, or save them all.'));
     if (many) {
       const box = el('div', 'ims-section ims-all');
-      const photos = d.items.filter((it) => it.kind === 'photo').length;
-      const videos = d.items.length - photos;
-      const what = [photos && `${photos} ${photos === 1 ? 'photo' : 'photos'}`, videos && `${videos} ${videos === 1 ? 'video' : 'videos'}`].filter(Boolean).join(' and ');
-      const all = option(box, `${d.all ?? 'All'} (${d.items.length})`, `${what}, into one folder`, ICONS.stack, null, () => {
-        const files = d.items.map((it, i) => {
-          const best = bestFile(it);
-          return { url: best.url, name: `${d.folder}/${d.single(i)}.${extensionOf(best.url, it.kind)}` };
-        });
-        start(entry, { kind: 'batch', files }, `${d.items.length} files`);
-      });
-      if (!item) all.classList.add('ims-best');
+      const all = option(box, `${d.all ?? 'All'} (${d.items.length})`, `${tally(d.items)}, ${into}`, ICONS.stack, null, () =>
+        start(entry, batch(d.items.map((_, i) => i)), `${d.items.length} files`),
+      );
+      if (!picks.length) all.classList.add('ims-best');
       parts.push(box);
     }
 
-    root.replaceChildren(...parts);
+    const focused = body.contains(document.activeElement);
+    body.replaceChildren(...parts);
+    if (focused) body.querySelector('.ims-option')?.focus({ preventScroll: true, focusVisible: false });
     showSizes();
+    if (item) loadSizesOf([item]);
     place();
-    root.querySelector('.ims-tab[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    if (!menu.chosen && picks.length) reveal(tabs?.children[picks[0]]);
+  }
+
+  // Scrolls the thumbnails, and nothing else on the page, to show this one with some around it.
+  function reveal(cell) {
+    if (!cell) return;
+    const box = cell.parentElement;
+    const [c, b] = [cell.getBoundingClientRect(), box.getBoundingClientRect()];
+    box.scrollLeft += c.left + c.width / 2 - (b.left + b.width / 2);
+    box.scrollTop += c.top + c.height / 2 - (b.top + b.height / 2);
+  }
+
+  function tally(items) {
+    const photos = items.filter((item) => item.kind === 'photo').length;
+    const videos = items.length - photos;
+    return [photos && `${photos} ${photos === 1 ? 'photo' : 'photos'}`, videos && `${videos} ${videos === 1 ? 'video' : 'videos'}`].filter(Boolean).join(' and ');
+  }
+
+  // What's picked, when it's more than one: a single button for them all.
+  function several(picks, detail, batch) {
+    const { d, entry } = menu;
+    const box = el('div', 'ims-section');
+    const heading = el('div', 'ims-label');
+    const clear = el('button', 'ims-clear', 'Clear');
+    clear.type = 'button';
+    clear.addEventListener('click', () => {
+      // Back to the one showing, as when the menu opened.
+      menu.chosen = false;
+      menu.last = null;
+      const at = d.now?.(menu.entry) ?? null;
+      select(at == null ? [] : [at]);
+    });
+    heading.append(svg(ICONS.stack, 'ims-icon'), el('span', '', `${picks.length} selected`), clear);
+    const row = el('div', 'ims-row');
+    box.append(heading, row);
+    const button = option(row, `Download ${picks.length}`, detail, null, null, () => start(entry, batch(picks), `${picks.length} files`));
+    button.classList.add('ims-best');
+    preview(button, picks.slice(0, 3).map((i) => d.items[i]));
+    return box;
+  }
+
+  // A tiny picture of what a button saves, at its left: of up to three, one behind the other.
+  function preview(button, items) {
+    const images = items.map(picture).filter(Boolean);
+    if (!images.length) return;
+    const box = el('span', 'ims-preview');
+    box.append(...images);
+    button.classList.add('ims-pictured');
+    button.prepend(box);
   }
 
   function option(box, title, detail, icon, size, run) {
@@ -919,20 +1448,20 @@
     return button;
   }
 
-  function sizeLine(url) {
+  function sizeLine(...urls) {
     const line = el('span', 'ims-option-size', '…');
-    line.dataset.sizeOf = url;
+    line.dataset.sizeOf = urls.filter(Boolean).join(' ');
     return line;
   }
 
-  function formats(entry, d, item, index, primary) {
+  function formats(entry, d, item, index) {
     const box = el('div', 'ims-section');
     const name = d.single(index);
     const heading = el('div', 'ims-label');
     const many = d.items.length > 1;
     heading.append(
       svg(item.picture ? ICONS.person : item.kind === 'video' ? ICONS.film : ICONS.photo, 'ims-icon'),
-      el('span', '', item.picture ? 'Profile picture' : `${many ? 'This ' : ''}${item.kind === 'video' ? 'video' : 'photo'}`),
+      el('span', '', item.picture ? 'Profile picture' : item.kind === 'video' ? (many ? 'This video' : 'Video') : many ? 'This photo' : 'Photo'),
     );
     box.append(heading);
     const row = el('div', 'ims-row');
@@ -940,24 +1469,35 @@
     if (item.kind === 'video') {
       const sizes = videoSizes(item);
       for (const [title, v] of sizes) {
-        const dims = v.width && v.height ? `${v.width}×${v.height}` : 'MP4';
-        const file = title === 'Original' ? name : `${name}_${v.width}x${v.height}`;
-        option(row, sizes.length > 1 ? title : 'MP4', dims, null, sizeLine(v.url), () => start(entry, { kind: 'file', url: v.url, name: `${file}.mp4` }, 'MP4'));
+        const dims = v.width && v.height ? `${v.width}×${v.height}` : '';
+        const file = `${title === 'Original' || title === 'Standard' ? name : `${name}_${v.width}x${v.height}`}.mp4`;
+        const job = v === item.sharp ? { kind: 'join', url: v.url, sound: v.sound, name: file } : { kind: 'file', url: v.url, name: file };
+        option(row, sizes.length > 1 ? title : 'MP4', dims, null, sizeLine(v.url, v.sound), () => start(entry, job, 'MP4'));
       }
+      if (sizes[0][1] === item.sharp && item.sharp.codec !== 'avc1') {
+        const format = item.sharp.codec === 'av01' ? 'AV1' : 'VP9';
+        box.append(el('div', 'ims-fine', `${sizes[0][0]} is in a newer format (${format}). If it won't play somewhere, take ${sizes[1][0]}.`));
+      }
+      const more = el('div', 'ims-row ims-more');
+      box.append(more);
       if (item.audio) {
-        const more = el('div', 'ims-row ims-more');
-        box.append(more);
+        // The largest MP4 has the best sound. Its size follows from its length: 192 kbps throughout.
         const about = item.seconds ? ` · ≈ ${megabytes((item.seconds * MP3_KBPS * 1000) / 8)}` : '';
-        option(more, 'MP3', `The sound${about}`, ICONS.note, null, () =>
+        option(more, 'MP3', `Sound${about}`, ICONS.note, null, () =>
           start(entry, { kind: 'mp3', url: item.videos[0].url, seconds: item.seconds, name: `${name}.mp3` }, 'MP3'),
         );
-        // The cover: the still Instagram shows before the video plays.
-        if (item.images[0]) {
-          const cover = item.images[0];
-          option(more, 'Cover', 'The still, as a photo', ICONS.photo, null, () =>
-            start(entry, { kind: 'file', url: cover.url, name: `${name}_cover.${extensionOf(cover.url, 'photo')}` }, 'Cover'),
-          );
-        }
+      }
+      // GIFs get up to 480 pixels wide: the smallest MP4 that's still that sharp is plenty.
+      const source = item.videos.map(measured).reverse().find((v) => Math.max(v.width, v.height) >= 480) ?? item.videos[0];
+      option(more, 'GIF', item.seconds > GIF_SECONDS + 0.5 ? `First ${GIF_SECONDS} s` : 'Animated', ICONS.loop, null, () =>
+        start(entry, { kind: 'gif', url: source.url, seconds: item.seconds, name: `${name}.gif` }, 'GIF'),
+      );
+      // The cover: the still Instagram shows before the video plays.
+      if (item.images[0]) {
+        const cover = item.images[0];
+        option(more, 'Cover', 'The still, as a photo', ICONS.photo, null, () =>
+          start(entry, { kind: 'file', url: cover.url, name: `${name}_cover.${extensionOf(cover.url, 'photo')}` }, 'Cover'),
+        );
       }
     } else {
       const v = item.images[0];
@@ -966,15 +1506,30 @@
         start(entry, { kind: 'file', url: v.url, name: `${name}.${ending}` }, 'Photo'),
       );
     }
-    if (primary) row.firstChild?.classList.add('ims-best');
+    row.firstChild?.classList.add('ims-best');
+    if (row.firstChild) preview(row.firstChild, [item]);
     return box;
   }
 
   function place() {
     if (!menu) return;
-    const at = menu.entry.button.getBoundingClientRect();
-    if (!menu.entry.button.isConnected || at.bottom < 0 || at.top > innerHeight) return closeMenu();
+    const button = buttonNow()?.button;
+    if (!button) return; // it stays where it is until there's one again
+    const at = button.getBoundingClientRect();
+    if (at.bottom < 0 || at.top > innerHeight) return closeMenu();
     const { offsetWidth: w, offsetHeight: h } = menu.root;
+    // By a carousel it goes beside the photo when there's room, so that Next and Back stay free.
+    if (menu.frame) {
+      const box = menu.frame.getBoundingClientRect();
+      const sides = [box.left - 8 - w, box.right + 8];
+      if (at.left + at.right > box.left + box.right) sides.reverse(); // the button's own side first
+      const left = sides.find((x) => x >= 8 && x + w <= innerWidth - 8);
+      if (left != null) {
+        menu.root.style.left = `${left}px`;
+        menu.root.style.top = `${Math.max(8, Math.min(at.top, innerHeight - 8 - h))}px`;
+        return;
+      }
+    }
     const below = at.bottom + 6 + h <= innerHeight - 8;
     const fromRight = at.left + w > innerWidth - 8;
     menu.root.style.left = `${Math.max(8, fromRight ? at.right - w : at.left)}px`;
@@ -984,6 +1539,7 @@
   function closeMenu(focusButton = false) {
     if (!menu) return;
     const { entry, root } = menu;
+    letGo(menu);
     menu = null;
     root.remove();
     entry.slot.classList.remove('ims-open');
@@ -992,7 +1548,11 @@
   }
 
   document.addEventListener('pointerdown', (e) => {
-    if (menu && !menu.root.contains(e.target) && !menu.entry.slot.contains(e.target)) closeMenu();
+    if (!menu || menu.root.contains(e.target) || menu.entry.slot.contains(e.target)) return;
+    if (!isStep(e.target)) return closeMenu();
+    // The menu goes along, and shows what's next again unless several are picked.
+    if (menu.selected.size < 2) menu.chosen = false;
+    for (const ms of [300, 600, 1000]) setTimeout(schedule, ms); // the slides take a moment, and needn't change the page
   }, true);
   window.addEventListener('keydown', (e) => {
     if (!menu) return;
@@ -1003,10 +1563,19 @@
     } else if (menu.root.contains(e.target)) {
       e.stopImmediatePropagation(); // Instagram's own keys (arrows move stories along) stay out of it
       if (e.key.startsWith('Arrow')) {
-        const all = [...menu.root.querySelectorAll('button')];
+        const all = [...menu.root.querySelectorAll('button:not(.ims-tick)')];
+        const at = all.indexOf(document.activeElement);
         const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
-        all[(all.indexOf(document.activeElement) + step + all.length) % all.length]?.focus();
+        // In the grid, up and down go by rows, and out of it at its ends.
+        const row = /Up|Down/.test(e.key) && document.activeElement.closest('.ims-grid') ? 4 : 1;
+        const cells = menu.tabs?.childElementCount ?? 0;
+        const to = row === 1 ? at + step : step > 0 ? Math.min(at + 4, cells) : at - 4 >= 0 ? at - 4 : all.length - 1;
+        all[(to + all.length) % all.length]?.focus();
         e.preventDefault();
+        menu.chosen = true; // it stays put for whoever is going through it
+      } else if (e.key === ' ' && e.target.matches('.ims-tab')) {
+        e.preventDefault();
+        choose([...menu.tabs.children].indexOf(e.target.parentElement), 'toggle');
       }
     }
   }, true);
@@ -1063,10 +1632,14 @@
         label(entry, `${what}: ${Math.round(part * 100)}%. Click to cancel`);
       } else if (msg.type === 'done') {
         finish('done');
+        // `note` says why it isn't in the folder the user picked.
+        const note = msg.note ? ` ${msg.note}` : '';
         if (job.kind === 'batch') {
           const failed = Number(msg.failed) || 0;
-          toast(failed ? `Saved ${job.files.length - failed} of ${job.files.length}. ${failed} couldn't be downloaded.` : `Saved ${job.files.length} files to your Downloads, in the folder ${job.files[0].name.split('/')[0]}.`);
-        }
+          const where = [...(msg.to ?? []), job.files[0].name.split('/')[0]].join(' › ');
+          if (msg.zip) toast(`Saved ${job.files.length} files as one ZIP.`);
+          else toast((failed ? `Saved ${job.files.length - failed} of ${job.files.length} to ${where}. ${failed} couldn't be downloaded.` : `Saved ${job.files.length} files to ${where}.`) + note);
+        } else if (note) toast(`Saved to Downloads.${note}`);
       } else if (msg.type === 'error') {
         finish('error');
         toast(msg.message);
@@ -1095,6 +1668,7 @@
   // ---------- for the toolbar panel ----------
 
   let lastError = '';
+  let picked = null; // which story the last menu showed, and how that was worked out
 
   function pageScript() {
     return new Promise((resolve) => {
@@ -1152,6 +1726,8 @@
           known: { media: media.size, reels: reels.size, users: users.size, highlights: highlights.size, files: byFile.size },
           buttons: counts,
           lastError,
+          asked: answers,
+          picked,
           settings: { corner: document.documentElement.dataset.imsCorner, show: document.documentElement.dataset.imsShow },
           ...layout(),
         },

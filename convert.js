@@ -1,19 +1,28 @@
-// Makes an MP3 from a video on Instagram, on this computer. Runs in a page (see background.js); the
-// encoding itself is in encode-worker.js.
+// Makes MP3s and GIFs from videos on Instagram, puts a sharp picture and its sound together, and makes
+// ZIPs of several photos and videos, all on this computer.
+// Runs in a page (see background.js); the encoding itself is in encode-worker.js.
+import { joinTracks } from './join.js';
+
+const GIF_SECONDS = 30; // longest GIF; keep in step with content.js
+const GIF_WIDTH = 480;
+const GIF_HEIGHT = 600;
 const MP3_MINUTES = 20; // the whole sound is held in memory while it's encoded
 const MP3_RATE = 44100;
 
 export async function convert(job, progress, signal) {
-  if (job.seconds > MP3_MINUTES * 60) {
+  if (job.kind === 'zip') return zip(job.files, progress, signal);
+  if (job.kind === 'join') return together(job, progress, signal);
+  if (job.kind === 'mp3' && job.seconds > MP3_MINUTES * 60) {
     throw new Error(`MP3s can be made of videos up to ${MP3_MINUTES} minutes. Save the MP4 instead.`);
   }
   const video = await load(job.url, (part) => progress(part * 0.25), signal);
-  return toMp3(video, (part) => progress(0.25 + part * 0.75), signal);
+  const rest = (part) => progress(0.25 + part * 0.75);
+  return job.kind === 'mp3' ? toMp3(video, rest, signal) : toGif(video, job.smooth, rest, signal);
 }
 
 async function load(url, progress, signal) {
   const res = await fetch(url, { signal, credentials: 'omit' });
-  if (!res.ok) throw new Error(`Instagram didn't hand over the video (${res.status}). Reload the page and try again.`);
+  if (!res.ok) throw new Error(`Instagram didn't hand over the file (${res.status}). Reload the page and try again.`);
   const total = Number(res.headers.get('content-length')) || 0;
   const parts = [];
   let got = 0;
@@ -24,6 +33,17 @@ async function load(url, progress, signal) {
     got += value.length;
     if (total) progress(Math.min(1, got / total));
   }
+  return new Blob(parts, { type: res.headers.get('content-type') || 'application/octet-stream' });
+}
+
+// The picture and the sound of a video in one MP4. Nearly all of the data is the picture's.
+async function together({ url, sound }, progress, signal) {
+  const [picture, heard] = await Promise.all([
+    load(url, progress, signal),
+    sound ? load(sound, () => {}, signal) : null,
+  ]);
+  const parts = joinTracks(await picture.arrayBuffer(), heard && (await heard.arrayBuffer()));
+  signal.throwIfAborted();
   return new Blob(parts, { type: 'video/mp4' });
 }
 
@@ -61,6 +81,8 @@ function startWorker(signal) {
   };
 }
 
+// ---------- MP3 ----------
+
 async function toMp3(video, progress, signal) {
   let sound;
   try {
@@ -79,4 +101,137 @@ async function toMp3(video, progress, signal) {
   } finally {
     worker.stop();
   }
+}
+
+// ---------- GIF ----------
+
+const once = (target, name, signal) =>
+  new Promise((resolve, reject) => {
+    const stop = new AbortController();
+    const end = (fn, value) => {
+      stop.abort();
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => end(reject, new Error('The video took too long to read.')), 20000);
+    target.addEventListener(name, () => end(resolve), { signal: stop.signal });
+    target.addEventListener('error', () => end(reject, new Error("The video couldn't be read.")), { signal: stop.signal });
+    signal.addEventListener('abort', () => end(reject, new DOMException('Cancelled', 'AbortError')), { signal: stop.signal });
+  });
+
+async function toGif(blob, smooth, progress, signal) {
+  const url = URL.createObjectURL(blob);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  const worker = startWorker(signal);
+  try {
+    const ready = once(video, 'loadeddata', signal);
+    video.src = url;
+    await ready;
+    const scale = Math.min(1, GIF_WIDTH / video.videoWidth, GIF_HEIGHT / video.videoHeight);
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { willReadFrequently: true, alpha: false });
+    context.imageSmoothingQuality = 'high';
+
+    const seconds = Math.min(video.duration, GIF_SECONDS);
+    // GIF times are whole hundredths of a second: 20 frames a second for X's own GIFs, 12.5 otherwise.
+    const delay = smooth && seconds <= 15 ? 50 : 80;
+    const count = Math.max(1, Math.floor((seconds * 1000) / delay));
+    await worker.ask({ type: 'gif-start', width, height, delay });
+    for (let i = 0; i < count; i++) {
+      // The middle of the frame's time, and never past the end, where browsers differ.
+      const at = Math.min(((i + 0.5) * delay) / 1000, Math.max(0, video.duration - 0.05));
+      if (Math.abs(video.currentTime - at) > 0.001) {
+        const sought = once(video, 'seeked', signal);
+        video.currentTime = at;
+        await sought;
+      }
+      context.drawImage(video, 0, 0, width, height);
+      const { data } = context.getImageData(0, 0, width, height);
+      await worker.ask({ type: 'gif-frame', pixels: data.buffer }, [data.buffer]);
+      progress((i + 1) / count);
+    }
+    return new Blob([await worker.ask({ type: 'gif-end' })], { type: 'image/gif' });
+  } finally {
+    worker.stop();
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+// ---------- ZIP ----------
+
+// The files as they are (photos and videos are compressed already), with UTF-8 names.
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+async function zip(files, progress, signal) {
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [];
+  const entries = [];
+  let offset = 0;
+  for (const [i, file] of files.entries()) {
+    const blob = await load(file.url, (part) => progress((i + part) / files.length), signal);
+    const data = new Uint8Array(await blob.arrayBuffer());
+    const name = new TextEncoder().encode(file.name);
+    const crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true); // version needed
+    local.setUint16(6, 0x0800, true); // UTF-8 names
+    local.setUint16(8, 0, true); // stored
+    local.setUint16(10, time, true);
+    local.setUint16(12, date, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, data.length, true);
+    local.setUint32(22, data.length, true);
+    local.setUint16(26, name.length, true);
+    parts.push(local.buffer, name, data);
+    entries.push({ name, crc, size: data.length, offset });
+    offset += 30 + name.length + data.length;
+  }
+  const start = offset;
+  for (const e of entries) {
+    const central = new DataView(new ArrayBuffer(46));
+    central.setUint32(0, 0x02014b50, true);
+    central.setUint16(4, 20, true);
+    central.setUint16(6, 20, true);
+    central.setUint16(8, 0x0800, true);
+    central.setUint16(10, 0, true);
+    central.setUint16(12, time, true);
+    central.setUint16(14, date, true);
+    central.setUint32(16, e.crc, true);
+    central.setUint32(20, e.size, true);
+    central.setUint32(24, e.size, true);
+    central.setUint16(28, e.name.length, true);
+    central.setUint32(42, e.offset, true);
+    parts.push(central.buffer, e.name);
+    offset += 46 + e.name.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, offset - start, true);
+  end.setUint32(16, start, true);
+  parts.push(end.buffer);
+  return new Blob(parts, { type: 'application/zip' });
 }

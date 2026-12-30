@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Instagram Media Downloader",
   "version": "1.0.0",
-  "description": "Save photos, videos, whole carousels, stories, highlights and profile pictures from Instagram, from a small button on each.",
-  "minimum_chrome_version": "116",
+  "description": "Save photos, videos, whole carousels, stories, highlights and profile pictures from Instagram. Videos also as MP3 or GIF.",
+  "minimum_chrome_version": "122",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
